@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -8,7 +8,46 @@ using UnityEngine.InputSystem;
 
 public class PipePuzzleController : MonoBehaviour
 {
+    // 盤面サイズと成長段階の境界値を共通化し、判定とUIの表示がずれないようにする。
+    private const int GridSize = 3;
+    private const int MaxPlantGrowth = 100;
+    private const int FirstGrowthThreshold = 30;
+    private const int SecondGrowthThreshold = 60;
+    private const int FinalGrowthThreshold = 90;
+    private const int FirstPlantStageIndex = 1;
+    private const int SecondPlantStageIndex = 2;
+    private const int FinalPlantStageIndex = 3;
+    private const int PlantStageCount = FinalPlantStageIndex + 1;
+    private const float TileRotationAngle = 90f;
+    private const int RotationDirectionCount = 4;
+    private const float MinimumRotationDuration = 0.01f;
+    private const float MinimumEffectDuration = 0.1f;
+    private const float MinimumFlowSpeed = 0.05f;
+    private const float MinimumFlowDuration = 0.0001f;
+    private const float MinimumWaterHeadSize = 0.01f;
+    private const float MinimumWaterLineWidth = 0.001f;
+    private const int WaterLineRounding = 4;
+    private const string TileNamePrefix = "Tile_R";
+    private const string StraightPipePrefix = "Pipe_Straight";
+    private const string HorizontalPipePrefix = "Pipe_Horizontal";
+    private const string VerticalPipePrefix = "Pipe_Vertical";
+    private const string LegacyVerticalPipePrefix = "Pipe_Vartical";
+
+    // OnGUIの位置・大きさをまとめ、見た目の調整箇所を分かりやすくする。
+    private const float GrowthBarX = 20f;
+    private const float GrowthBarY = 48f;
+    private const float GrowthBarWidth = 264f;
+    private const float GrowthBarHeight = 28f;
+    private const float GrowthBarBorder = 2f;
+    private const int GrowthLabelFontSize = 18;
+    private const float GrowthLabelY = 15f;
+    private const float GrowthLabelWidth = 280f;
+    private const float GrowthLabelHeight = 30f;
+    private const int ClearLabelFontSize = 48;
+    private const float ClearLabelHeight = 80f;
+
     [Header("カメラ設定")]
+    // Raycastによる入力とカメラシェイクに同じカメラを使用する。
     [SerializeField] private Camera _mainCamera;
 
     [Header("回転設定")]
@@ -16,7 +55,8 @@ public class PipePuzzleController : MonoBehaviour
 
     [Header("植物の成長設定")]
     [SerializeField, Min(1)] private int _growthPerRotation = 10;
-    [SerializeField] private GameObject[] _plantStages = new GameObject[4];
+    // 配列の番号を成長段階に対応させ、同時に複数のモデルが表示されないようにする。
+    [SerializeField] private GameObject[] _plantStages = new GameObject[PlantStageCount];
 
     [Header("進捗バー点滅設定")]
     [Tooltip("成長度90%以上で点滅する速さ")]
@@ -37,6 +77,10 @@ public class PipePuzzleController : MonoBehaviour
 
     [Tooltip("植物の最終的な大きさ")]
     [SerializeField, Min(1f)] private float _plantScaleMultiplier = 2.5f;
+
+    [Header("ツタの侵食演出設定")]
+    // 部屋全体に侵食を広げられるよう、複数のツタをInspectorから登録する。
+    [SerializeField] private VineGenerator[] _vineGenerators;
 
     [Header("通水演出設定")]
     [Tooltip("クリア判定が出たときに水を流すか")]
@@ -61,12 +105,15 @@ public class PipePuzzleController : MonoBehaviour
     [Tooltip("水が満ちたタイルを水色に寄せる強さ（0で色は変えない）")]
     [SerializeField, Range(0f, 1f)] private float _waterTint = 0.6f;
 
+    // 回転や通水が重ならないように、操作できる状態かどうかを管理する。
     private bool _isRotating = false;
     private bool _isClear = false;
-    private bool _boardReady = false;
+    private bool _isBoardReady = false;
     private bool _isFlowing = false;
+    // 最大成長演出はゲーム中に一度だけ再生する。
     private bool _hasPlayedMaxGrowthEffect = false;
 
+    // 回転数はクリア時の記録用、成長度は植物とUIの共通の判定値。
     private int _rotationCount = 0;
     private int _plantGrowth = 0;
 
@@ -74,14 +121,13 @@ public class PipePuzzleController : MonoBehaviour
     private Vector3 _cameraInitialLocalPosition;
     private Vector3 _plantInitialLocalScale;
 
-    private const int GridSize = 3;
-
     private enum PipeType
     {
         Straight,
         Corner
     }
 
+    // 各方向に異なるビットを割り当て、複数の開口を1つの値で管理する。
     [System.Flags]
     private enum Direction
     {
@@ -92,10 +138,11 @@ public class PipePuzzleController : MonoBehaviour
         West = 8
     }
 
+    // 行・列でタイルとパイプの種類を対応付け、検索結果を再利用する。
     private readonly Transform[,] _tiles = new Transform[GridSize, GridSize];
     private readonly PipeType[,] _pipeTypes = new PipeType[GridSize, GridSize];
 
-    // 通水演出用のキャッシュ
+    // 通水中の繰り返し取得を避けるため、Rendererと元の色を保持する。
     private List<Renderer>[,] _tileRenderers;
     private List<Color>[,] _tileBaseColors;
     private MaterialPropertyBlock _propertyBlock;
@@ -103,48 +150,56 @@ public class PipePuzzleController : MonoBehaviour
     private GameObject _waterHead;
     private LineRenderer _waterLine;
 
-    private static readonly int FillId = Shader.PropertyToID("_Fill");
-    private static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
-    private static readonly int ColorId = Shader.PropertyToID("_Color");
-    private static readonly int EmissionColorId = Shader.PropertyToID("_EmissionColor");
+    // 実行時に作成したマテリアルだけを保持し、シーン破棄時に解放する。
+    private Material _waterHeadMaterial;
+    private Material _waterLineMaterial;
 
-    // ゲーム開始時
+    // シェーダーのプロパティ名をIDに変換し、更新ごとの文字列検索を避ける。
+    private static readonly int _fillId = Shader.PropertyToID("_Fill");
+    private static readonly int _baseColorId = Shader.PropertyToID("_BaseColor");
+    private static readonly int _colorId = Shader.PropertyToID("_Color");
+    private static readonly int _emissionColorId = Shader.PropertyToID("_EmissionColor");
+
+    // 入力や演出に必要な参照を最初に取得し、毎フレームの検索を避ける。
     private void Start()
     {
+        // 既存シーンとの互換性のため、Inspectorが未設定の場合だけMainCameraタグから取得する。
         if (_mainCamera == null)
         {
             _mainCamera = Camera.main;
         }
 
+        // 揺れによる座標の累積を防ぐため、基準位置を記憶する。
         if (_mainCamera != null)
         {
             _cameraInitialLocalPosition = _mainCamera.transform.localPosition;
         }
 
-        if (_plantStages != null && _plantStages.Length > 3 && _plantStages[3] != null)
+        // 巨大化倍率を元のサイズに対して適用できるようにする。
+        if (HasFinalPlant())
         {
-            _plantInitialLocalScale = _plantStages[3].transform.localScale;
+            _plantInitialLocalScale = _plantStages[FinalPlantStageIndex].transform.localScale;
         }
 
         UpdatePlantVisual();
 
-        _boardReady = LoadTiles();
+        _isBoardReady = LoadTiles();
 
-        if (_boardReady)
+        if (_isBoardReady)
         {
             CacheTileRenderers();
             CheckPuzzleClear();
         }
     }
 
-    // タイルを読み込む
+    // シーン上の命名規則を利用し、開始時に一度だけ3×3のタイルを取得する。
     private bool LoadTiles()
     {
         for (int row = 0; row < GridSize; row++)
         {
-            for (int col = 0; col < GridSize; col++)
+            for (int column = 0; column < GridSize; column++)
             {
-                string tileName = $"Tile_R{row + 1}_C{col + 1}";
+                string tileName = $"{TileNamePrefix}{row + 1}_C{column + 1}";
                 Transform tile = transform.Find(tileName);
 
                 if (tile == null)
@@ -153,12 +208,13 @@ public class PipePuzzleController : MonoBehaviour
                     return false;
                 }
 
-                _tiles[row, col] = tile;
+                _tiles[row, column] = tile;
 
-                bool straight = false;
-                bool horizontal = false;
-                bool vertical = false;
+                bool hasStraightPipe = false;
+                bool hasHorizontalPipe = false;
+                bool hasVerticalPipe = false;
 
+                // 非表示の子も含めてパイプの形状を判定し、元のシーン構造を利用する。
                 foreach (Transform child in tile.GetComponentsInChildren<Transform>(true))
                 {
                     if (child == tile)
@@ -168,29 +224,30 @@ public class PipePuzzleController : MonoBehaviour
 
                     string childName = child.name.Trim();
 
-                    if (childName.StartsWith("Pipe_Straight"))
+                    if (childName.StartsWith(StraightPipePrefix))
                     {
-                        straight = true;
+                        hasStraightPipe = true;
                     }
 
-                    if (childName.StartsWith("Pipe_Horizontal"))
+                    if (childName.StartsWith(HorizontalPipePrefix))
                     {
-                        horizontal = true;
+                        hasHorizontalPipe = true;
                     }
 
-                    if (childName.StartsWith("Pipe_Vertical") || childName.StartsWith("Pipe_Vartical"))
+                    // 既存シーンの綴り違いにも対応し、アセット名の変更を不要にする。
+                    if (childName.StartsWith(VerticalPipePrefix) || childName.StartsWith(LegacyVerticalPipePrefix))
                     {
-                        vertical = true;
+                        hasVerticalPipe = true;
                     }
                 }
 
-                if (horizontal && vertical && !straight)
+                if (hasHorizontalPipe && hasVerticalPipe && !hasStraightPipe)
                 {
-                    _pipeTypes[row, col] = PipeType.Corner;
+                    _pipeTypes[row, column] = PipeType.Corner;
                 }
-                else if (straight && !horizontal && !vertical)
+                else if (hasStraightPipe && !hasHorizontalPipe && !hasVerticalPipe)
                 {
-                    _pipeTypes[row, col] = PipeType.Straight;
+                    _pipeTypes[row, column] = PipeType.Straight;
                 }
                 else
                 {
@@ -204,12 +261,17 @@ public class PipePuzzleController : MonoBehaviour
         return true;
     }
 
-    // 毎フレームの処理
+    // Updateには毎フレーム必要な処理の呼び出しだけを残す。
     private void Update()
     {
         UpdateBlinkEffect();
+        HandleTileInput();
+    }
 
-        if (!_boardReady || _isClear || _isRotating || _isFlowing || _mainCamera == null)
+    // クリア後・回転中・通水中は入力を受け付けず、回転処理の重複を防ぐ。
+    private void HandleTileInput()
+    {
+        if (!_isBoardReady || _isClear || _isRotating || _isFlowing || _mainCamera == null)
         {
             return;
         }
@@ -219,18 +281,20 @@ public class PipePuzzleController : MonoBehaviour
             return;
         }
 
+        // マウスの画面座標をカメラから伸びる3D空間のRayに変換する。
         Ray ray = _mainCamera.ScreenPointToRay(mousePosition);
 
         if (Physics.Raycast(ray, out RaycastHit hit))
         {
             Transform clickedObject = hit.collider.transform;
 
+            // パイプの子Colliderをクリックしても、盤面直下のタイルを回転させられるようにする。
             while (clickedObject != null && clickedObject.parent != transform)
             {
                 clickedObject = clickedObject.parent;
             }
 
-            if (clickedObject == null || !clickedObject.name.StartsWith("Tile_R"))
+            if (clickedObject == null || !clickedObject.name.StartsWith(TileNamePrefix))
             {
                 return;
             }
@@ -239,11 +303,12 @@ public class PipePuzzleController : MonoBehaviour
         }
     }
 
-    // 進捗バーの点滅処理
+    // 最終成長段階ではSinで透明度を周期的に変え、危険度を伝える。
     private void UpdateBlinkEffect()
     {
-        if (_plantGrowth >= 90)
+        if (_plantGrowth >= FinalGrowthThreshold)
         {
+            // Sinの-1〜1を0〜1に変換し、設定した最小透明度と1の間を補間する。
             float blinkValue = (Mathf.Sin(Time.time * _blinkSpeed) + 1f) / 2f;
             _blinkAlpha = Mathf.Lerp(_blinkMinAlpha, 1f, blinkValue);
         }
@@ -253,7 +318,7 @@ public class PipePuzzleController : MonoBehaviour
         }
     }
 
-    // マウスクリック取得
+    // コンパイル時の入力システム設定に合わせ、利用できるAPIだけを呼び出す。
     private bool GetMouseClick(out Vector2 mousePosition)
     {
 #if ENABLE_INPUT_SYSTEM
@@ -275,30 +340,33 @@ public class PipePuzzleController : MonoBehaviour
         return false;
     }
 
-    // タイルを回転させる
+    // コルーチンで複数フレームに分け、回転アニメーション中の再入力を防ぐ。
     private IEnumerator RotateTile(Transform tile)
     {
         _isRotating = true;
 
         ClearFlowVisual();
 
+        // Y軸を90度回転させる目標姿勢を決め、Quaternionで滑らかに補間する。
         Quaternion startRotation = tile.localRotation;
-        Quaternion targetRotation = Quaternion.Euler(tile.localEulerAngles + new Vector3(0f, 90f, 0f));
+        Quaternion targetRotation = Quaternion.Euler(tile.localEulerAngles + new Vector3(0f, TileRotationAngle, 0f));
 
         float elapsedTime = 0f;
-        float duration = Mathf.Max(0.01f, _rotationDuration);
+        float duration = Mathf.Max(MinimumRotationDuration, _rotationDuration);
 
         while (elapsedTime < duration)
         {
             elapsedTime += Time.deltaTime;
 
-            float t = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(elapsedTime / duration));
+            // 加速・減速を付けるため、経過時間の割合をSmoothStepで補間する。
+            float progress = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(elapsedTime / duration));
 
-            tile.localRotation = Quaternion.Slerp(startRotation, targetRotation, t);
+            tile.localRotation = Quaternion.Slerp(startRotation, targetRotation, progress);
 
             yield return null;
         }
 
+        // 補間の誤差が残らないよう、終了時に正確な目標角度を代入する。
         tile.localRotation = targetRotation;
         _rotationCount++;
 
@@ -310,21 +378,25 @@ public class PipePuzzleController : MonoBehaviour
         _isRotating = false;
     }
 
+    // 回転回数に応じて成長度を増やし、最大値に達したときだけ侵食演出を開始する。
     private void GrowPlant()
     {
-        _plantGrowth = Mathf.Clamp(_plantGrowth + _growthPerRotation, 0, 100);
+        // Clampで成長度を0〜100に制限し、バーの範囲を超えないようにする。
+        _plantGrowth = Mathf.Clamp(_plantGrowth + _growthPerRotation, 0, MaxPlantGrowth);
 
         Debug.Log($"植物の成長度：{_plantGrowth}%");
 
         UpdatePlantVisual();
 
-        if (_plantGrowth >= 100 && !_hasPlayedMaxGrowthEffect)
+        if (_plantGrowth >= MaxPlantGrowth && !_hasPlayedMaxGrowthEffect)
         {
+            // 演出開始前にフラグを立て、100%以降の回転による二重再生を防ぐ。
             _hasPlayedMaxGrowthEffect = true;
             PlayMaxGrowthEffect();
         }
     }
 
+    // 最大成長時の複数の演出をまとめて呼び出し、各演出の実装を独立させる。
     private void PlayMaxGrowthEffect()
     {
         if (_mainCamera != null)
@@ -332,12 +404,42 @@ public class PipePuzzleController : MonoBehaviour
             StartCoroutine(ShakeCamera());
         }
 
-        if (_plantStages != null && _plantStages.Length > 3 && _plantStages[3] != null)
+        if (HasFinalPlant())
         {
             StartCoroutine(EnlargePlant());
         }
+
+        // カメラシェイクや巨大化の完了を待たず、同時にツタの侵食を開始する。
+        PlayVineGrowth();
     }
 
+    // 最終段階が未登録でも、カメラやツタの演出を実行できるようにする。
+    private bool HasFinalPlant()
+    {
+        return _plantStages != null && _plantStages.Length > FinalPlantStageIndex && _plantStages[FinalPlantStageIndex] != null;
+    }
+
+    // メッシュの生成や成長の時間管理はVineGeneratorに任せる。
+    private void PlayVineGrowth()
+    {
+        if (_vineGenerators == null)
+        {
+            return;
+        }
+
+        foreach (VineGenerator vineGenerator in _vineGenerators)
+        {
+            // 未登録の要素があっても、登録済みのツタの成長を妨げない。
+            if (vineGenerator == null)
+            {
+                continue;
+            }
+
+            vineGenerator.PlayGrowth();
+        }
+    }
+
+    // 最初のカメラ位置を基準に揺らし、終了時には元の位置へ戻す。
     private IEnumerator ShakeCamera()
     {
         if (_mainCamera == null)
@@ -346,16 +448,18 @@ public class PipePuzzleController : MonoBehaviour
         }
 
         float elapsedTime = 0f;
-        float duration = Mathf.Max(0.1f, _cameraShakeDuration);
+        float duration = Mathf.Max(MinimumEffectDuration, _cameraShakeDuration);
 
         while (elapsedTime < duration)
         {
             elapsedTime += Time.deltaTime;
 
             float progress = Mathf.Clamp01(elapsedTime / duration);
+            // 時間経過に応じて揺れ幅を小さくし、最後は静止するようにする。
             float strength = _cameraShakeStrength * (1f - progress);
             Vector2 shakeOffset = Random.insideUnitCircle * strength;
 
+            // 毎回元の座標にオフセットを加えることで、カメラが徐々にずれるのを防ぐ。
             _mainCamera.transform.localPosition = _cameraInitialLocalPosition
                 + new Vector3(shakeOffset.x, shakeOffset.y, 0f);
 
@@ -365,9 +469,10 @@ public class PipePuzzleController : MonoBehaviour
         _mainCamera.transform.localPosition = _cameraInitialLocalPosition;
     }
 
+    // 元のスケールと目標スケールを補間し、植物を指定時間で巨大化させる。
     private IEnumerator EnlargePlant()
     {
-        GameObject finalPlant = _plantStages[3];
+        GameObject finalPlant = _plantStages[FinalPlantStageIndex];
 
         if (finalPlant == null)
         {
@@ -378,7 +483,7 @@ public class PipePuzzleController : MonoBehaviour
         Vector3 targetScale = _plantInitialLocalScale * _plantScaleMultiplier;
 
         float elapsedTime = 0f;
-        float duration = Mathf.Max(0.1f, _plantScaleDuration);
+        float duration = Mathf.Max(MinimumEffectDuration, _plantScaleDuration);
 
         while (elapsedTime < duration)
         {
@@ -387,11 +492,7 @@ public class PipePuzzleController : MonoBehaviour
             float progress = Mathf.Clamp01(elapsedTime / duration);
             float smoothProgress = Mathf.SmoothStep(0f, 1f, progress);
 
-            finalPlant.transform.localScale = Vector3.Lerp(
-                startScale,
-                targetScale,
-                smoothProgress
-            );
+            finalPlant.transform.localScale = Vector3.Lerp(startScale, targetScale, smoothProgress);
 
             yield return null;
         }
@@ -399,7 +500,7 @@ public class PipePuzzleController : MonoBehaviour
         finalPlant.transform.localScale = targetScale;
     }
 
-    // 成長段階に応じて植物の表示を切り替える
+    // 各段階のモデルを作り直さず、対象のGameObjectだけを有効にして切り替える。
     private void UpdatePlantVisual()
     {
         if (_plantStages == null || _plantStages.Length == 0)
@@ -409,17 +510,17 @@ public class PipePuzzleController : MonoBehaviour
 
         int stage = 0;
 
-        if (_plantGrowth >= 90)
+        if (_plantGrowth >= FinalGrowthThreshold)
         {
-            stage = 3;
+            stage = FinalPlantStageIndex;
         }
-        else if (_plantGrowth >= 60)
+        else if (_plantGrowth >= SecondGrowthThreshold)
         {
-            stage = 2;
+            stage = SecondPlantStageIndex;
         }
-        else if (_plantGrowth >= 30)
+        else if (_plantGrowth >= FirstGrowthThreshold)
         {
-            stage = 1;
+            stage = FirstPlantStageIndex;
         }
 
         for (int i = 0; i < _plantStages.Length; i++)
@@ -433,11 +534,13 @@ public class PipePuzzleController : MonoBehaviour
         Debug.Log($"植物の成長段階：Stage{stage}");
     }
 
-    private Direction GetOpenDirections(int row, int col)
+    // タイルのY軸回転から現在の向きを求め、パイプの開口方向をビットフラグで表す。
+    private Direction GetOpenDirections(int row, int column)
     {
-        int rotation = Mathf.RoundToInt(_tiles[row, col].localEulerAngles.y / 90f) % 4;
+        // 一周で4方向に戻るため、回転回数の余りで向きを判定する。
+        int rotation = Mathf.RoundToInt(_tiles[row, column].localEulerAngles.y / TileRotationAngle) % RotationDirectionCount;
 
-        if (_pipeTypes[row, col] == PipeType.Straight)
+        if (_pipeTypes[row, column] == PipeType.Straight)
         {
             return rotation % 2 == 0
                 ? Direction.East | Direction.West
@@ -455,11 +558,13 @@ public class PipePuzzleController : MonoBehaviour
         return Direction.None;
     }
 
+    // ビットANDで必要な方向のフラグが含まれているか調べる。
     private bool HasOpening(Direction openings, Direction direction)
     {
         return (openings & direction) != Direction.None;
     }
 
+    // 隣接タイルの向かい合う開口を調べるため、反対方向を返す。
     private Direction GetOpposite(Direction direction)
     {
         switch (direction)
@@ -473,9 +578,10 @@ public class PipePuzzleController : MonoBehaviour
         return Direction.None;
     }
 
+    // 経路探索とクリア演出を分離し、通水演出の有無をInspectorで変更できるようにする。
     private void CheckPuzzleClear()
     {
-        if (!_boardReady || _isClear || _isFlowing)
+        if (!_isBoardReady || _isClear || _isFlowing)
         {
             return;
         }
@@ -503,37 +609,41 @@ public class PipePuzzleController : MonoBehaviour
     {
         path = null;
 
-        if (!_boardReady)
+        if (!_isBoardReady)
         {
             return false;
         }
 
+        // 探索中に回転角を繰り返し調べずに済むよう、全タイルの開口方向を記憶する。
         Direction[,] openings = new Direction[GridSize, GridSize];
 
         for (int row = 0; row < GridSize; row++)
         {
-            for (int col = 0; col < GridSize; col++)
+            for (int column = 0; column < GridSize; column++)
             {
-                openings[row, col] = GetOpenDirections(row, col);
+                openings[row, column] = GetOpenDirections(row, column);
             }
         }
 
+        // 入口が西を向いていなければ、盤面内がつながっていても水は入れない。
         if (!HasOpening(openings[0, 0], Direction.West))
         {
             return false;
         }
 
+        // 訪問済みのマスで循環を防ぎ、親配列で入口までの経路を復元する。
         bool[,] visited = new bool[GridSize, GridSize];
         Vector2Int[,] parents = new Vector2Int[GridSize, GridSize];
 
         for (int row = 0; row < GridSize; row++)
         {
-            for (int col = 0; col < GridSize; col++)
+            for (int column = 0; column < GridSize; column++)
             {
-                parents[row, col] = new Vector2Int(-1, -1);
+                parents[row, column] = new Vector2Int(-1, -1);
             }
         }
 
+        // FIFOのQueueを使う幅優先探索（BFS）で、入口から近いマスを順に調べる。
         Queue<Vector2Int> queue = new Queue<Vector2Int>();
 
         queue.Enqueue(new Vector2Int(0, 0));
@@ -547,19 +657,22 @@ public class PipePuzzleController : MonoBehaviour
             Direction.West
         };
 
+        // North、East、South、Westの順に対応する行・列の移動量。
         int[] rowOffsets = { -1, 0, 1, 0 };
-        int[] colOffsets = { 0, 1, 0, -1 };
+        int[] columnOffsets = { 0, 1, 0, -1 };
 
         while (queue.Count > 0)
         {
             Vector2Int current = queue.Dequeue();
 
+            // Vector2Intのxを列、yを行として扱い、配列の行・列の順序と区別する。
             int row = current.y;
-            int col = current.x;
+            int column = current.x;
 
+            // 右下に到達しても、南向きの出口がなければクリアにならない。
             if (row == GridSize - 1 &&
-                col == GridSize - 1 &&
-                HasOpening(openings[row, col], Direction.South))
+                column == GridSize - 1 &&
+                HasOpening(openings[row, column], Direction.South))
             {
                 path = BuildPathFromParents(parents, current);
                 return true;
@@ -568,52 +681,55 @@ public class PipePuzzleController : MonoBehaviour
             for (int i = 0; i < directions.Length; i++)
             {
                 int nextRow = row + rowOffsets[i];
-                int nextCol = col + colOffsets[i];
+                int nextColumn = column + columnOffsets[i];
 
                 if (nextRow < 0 || nextRow >= GridSize ||
-                    nextCol < 0 || nextCol >= GridSize)
+                    nextColumn < 0 || nextColumn >= GridSize)
                 {
                     continue;
                 }
 
-                if (visited[nextRow, nextCol])
+                if (visited[nextRow, nextColumn])
                 {
                     continue;
                 }
 
-                if (!HasOpening(openings[row, col], directions[i]))
+                // 現在のマスと隣のマスの開口が向かい合う場合だけ移動できる。
+                if (!HasOpening(openings[row, column], directions[i]))
                 {
                     continue;
                 }
 
-                if (!HasOpening(openings[nextRow, nextCol], GetOpposite(directions[i])))
+                if (!HasOpening(openings[nextRow, nextColumn], GetOpposite(directions[i])))
                 {
                     continue;
                 }
 
-                visited[nextRow, nextCol] = true;
-                parents[nextRow, nextCol] = new Vector2Int(col, row);
+                // キューに入れた時点で訪問済みにし、同じマスの重複登録を防ぐ。
+                visited[nextRow, nextColumn] = true;
+                parents[nextRow, nextColumn] = new Vector2Int(column, row);
 
-                queue.Enqueue(new Vector2Int(nextCol, nextRow));
+                queue.Enqueue(new Vector2Int(nextColumn, nextRow));
             }
         }
 
         return false;
     }
 
-    // 親配列から経路を作成する
+    // ゴールから親を逆にたどり、最後にReverseして入口から出口の順番に直す。
     private List<Vector2Int> BuildPathFromParents(Vector2Int[,] parents, Vector2Int goal)
     {
         List<Vector2Int> path = new List<Vector2Int>();
 
-        Vector2Int cursor = goal;
-        path.Add(cursor);
+        Vector2Int currentCell = goal;
+        path.Add(currentCell);
 
-        int guard = GridSize * GridSize + 1;
+        // 万一親配列が不正でも、無限ループにならないよう上限を設ける。
+        int remainingSteps = GridSize * GridSize + 1;
 
-        while ((cursor.x != 0 || cursor.y != 0) && guard-- > 0)
+        while ((currentCell.x != 0 || currentCell.y != 0) && remainingSteps-- > 0)
         {
-            Vector2Int parent = parents[cursor.y, cursor.x];
+            Vector2Int parent = parents[currentCell.y, currentCell.x];
 
             if (parent.x < 0 || parent.y < 0)
             {
@@ -621,7 +737,7 @@ public class PipePuzzleController : MonoBehaviour
             }
 
             path.Add(parent);
-            cursor = parent;
+            currentCell = parent;
         }
 
         path.Reverse();
@@ -629,6 +745,7 @@ public class PipePuzzleController : MonoBehaviour
         return path;
     }
 
+    // 見つかった経路に沿って水滴とLineRendererを動かし、各タイルの色も更新する。
     private IEnumerator PlayWaterFlow(List<Vector2Int> path)
     {
         if (path == null || path.Count < 2)
@@ -642,13 +759,14 @@ public class PipePuzzleController : MonoBehaviour
         ClearTileFill();
         EnsureFlowObjects();
 
-        int count = path.Count;
-        Vector3[] points = new Vector3[count];
+        int pointCount = path.Count;
+        Vector3[] points = new Vector3[pointCount];
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < pointCount; i++)
         {
             Transform tile = GetTile(path[i]);
 
+            // 水の表示は盤面の子なので、ワールド座標を盤面基準のローカル座標へ変換する。
             points[i] = tile != null
                 ? transform.InverseTransformPoint(tile.position)
                 : Vector3.zero;
@@ -663,37 +781,39 @@ public class PipePuzzleController : MonoBehaviour
 
         SetTileFill(path[0], 1f);
 
-        float speed = Mathf.Max(0.05f, _waterFlowSpeed);
+        float speed = Mathf.Max(MinimumFlowSpeed, _waterFlowSpeed);
 
-        for (int i = 1; i < count; i++)
+        for (int i = 1; i < pointCount; i++)
         {
-            Vector3 from = points[i - 1];
-            Vector3 to = points[i];
+            Vector3 startPoint = points[i - 1];
+            Vector3 endPoint = points[i];
 
-            float distance = Vector3.Distance(from, to);
-            float duration = Mathf.Max(0.0001f, distance / speed);
-            float elapsed = 0f;
+            float distance = Vector3.Distance(startPoint, endPoint);
+            // 距離÷速さで区間の移動時間を計算し、タイル間隔が違っても速度を保つ。
+            float duration = Mathf.Max(MinimumFlowDuration, distance / speed);
+            float elapsedTime = 0f;
 
-            while (elapsed < duration)
+            while (elapsedTime < duration)
             {
-                elapsed += Time.deltaTime;
+                elapsedTime += Time.deltaTime;
 
-                float t = Mathf.Clamp01(elapsed / duration);
+                float progress = Mathf.Clamp01(elapsedTime / duration);
 
-                Vector3 head = Vector3.Lerp(from, to, t);
+                Vector3 headPosition = Vector3.Lerp(startPoint, endPoint, progress);
 
-                _waterHead.transform.localPosition = head;
+                _waterHead.transform.localPosition = headPosition;
 
+                // 通過済みの点を残しながら先端だけを動かし、水が伸びるように見せる。
                 _waterLine.positionCount = i + 1;
-                _waterLine.SetPosition(i, head);
+                _waterLine.SetPosition(i, headPosition);
 
-                SetTileFill(path[i], t);
+                SetTileFill(path[i], progress);
 
                 yield return null;
             }
 
             SetTileFill(path[i], 1f);
-            _waterLine.SetPosition(i, to);
+            _waterLine.SetPosition(i, endPoint);
         }
 
         _waterHead.SetActive(false);
@@ -708,7 +828,7 @@ public class PipePuzzleController : MonoBehaviour
         PuzzleClear();
     }
 
-    // クリア処理
+    // クリア状態を保存し、入力処理とCLEAR表示で同じ状態を参照する。
     private void PuzzleClear()
     {
         _isClear = true;
@@ -716,7 +836,7 @@ public class PipePuzzleController : MonoBehaviour
         Debug.Log($"CLEAR！クリアまでの回転数：{_rotationCount}回");
     }
 
-    // 経路のタイルを取得
+    // 経路座標を配列の範囲内に制限し、不正な参照を防ぐ。
     private Transform GetTile(Vector2Int cell)
     {
         if (cell.x < 0 || cell.x >= GridSize ||
@@ -728,7 +848,7 @@ public class PipePuzzleController : MonoBehaviour
         return _tiles[cell.y, cell.x];
     }
 
-    // 各タイルのRendererと元の色を記憶する
+    // 通水中にGetComponentsInChildrenやマテリアルの色取得を繰り返さないよう、開始時にキャッシュする。
     private void CacheTileRenderers()
     {
         _tileRenderers = new List<Renderer>[GridSize, GridSize];
@@ -738,12 +858,12 @@ public class PipePuzzleController : MonoBehaviour
 
         for (int row = 0; row < GridSize; row++)
         {
-            for (int col = 0; col < GridSize; col++)
+            for (int column = 0; column < GridSize; column++)
             {
                 List<Renderer> renderers = new List<Renderer>();
                 List<Color> colors = new List<Color>();
 
-                Transform tile = _tiles[row, col];
+                Transform tile = _tiles[row, column];
 
                 if (tile != null)
                 {
@@ -759,13 +879,13 @@ public class PipePuzzleController : MonoBehaviour
                     }
                 }
 
-                _tileRenderers[row, col] = renderers;
-                _tileBaseColors[row, col] = colors;
+                _tileRenderers[row, column] = renderers;
+                _tileBaseColors[row, column] = colors;
             }
         }
     }
 
-    // マテリアルの基本色を取得
+    // URPと従来のシェーダーで色プロパティ名が異なるため、存在する方を参照する。
     private static Color GetMaterialColor(Renderer renderer)
     {
         Material material = renderer.sharedMaterial;
@@ -775,20 +895,20 @@ public class PipePuzzleController : MonoBehaviour
             return Color.white;
         }
 
-        if (material.HasProperty(BaseColorId))
+        if (material.HasProperty(_baseColorId))
         {
-            return material.GetColor(BaseColorId);
+            return material.GetColor(_baseColorId);
         }
 
-        if (material.HasProperty(ColorId))
+        if (material.HasProperty(_colorId))
         {
-            return material.GetColor(ColorId);
+            return material.GetColor(_colorId);
         }
 
         return Color.white;
     }
 
-    // 水滴・水流ラインを作成する
+    // 通水オブジェクトを必要になったときだけ生成し、以降は再利用する。
     private void EnsureFlowObjects()
     {
         if (_propertyBlock == null)
@@ -802,22 +922,24 @@ public class PipePuzzleController : MonoBehaviour
             _waterHead.name = "WaterHead";
 
             _waterHead.transform.SetParent(transform, false);
-            _waterHead.transform.localScale = Vector3.one * Mathf.Max(0.01f, _waterHeadSize);
+            _waterHead.transform.localScale = Vector3.one * Mathf.Max(MinimumWaterHeadSize, _waterHeadSize);
 
             Collider collider = _waterHead.GetComponent<Collider>();
 
             if (collider != null)
             {
+                // Destroyはフレーム終了時に処理されるため、先に無効化してRaycastを遮らないようにする。
+                collider.enabled = false;
                 Destroy(collider);
             }
 
-            Material headMaterial = CreateFlowMaterial(_waterColor);
+            _waterHeadMaterial = CreateFlowMaterial(_waterColor);
 
             Renderer headRenderer = _waterHead.GetComponent<Renderer>();
 
-            if (headRenderer != null && headMaterial != null)
+            if (headRenderer != null && _waterHeadMaterial != null)
             {
-                headRenderer.sharedMaterial = headMaterial;
+                headRenderer.sharedMaterial = _waterHeadMaterial;
             }
 
             _waterHead.SetActive(false);
@@ -831,9 +953,9 @@ public class PipePuzzleController : MonoBehaviour
 
             _waterLine = lineObject.AddComponent<LineRenderer>();
             _waterLine.useWorldSpace = false;
-            _waterLine.widthMultiplier = Mathf.Max(0.001f, _waterLineWidth);
-            _waterLine.numCapVertices = 4;
-            _waterLine.numCornerVertices = 4;
+            _waterLine.widthMultiplier = Mathf.Max(MinimumWaterLineWidth, _waterLineWidth);
+            _waterLine.numCapVertices = WaterLineRounding;
+            _waterLine.numCornerVertices = WaterLineRounding;
             _waterLine.alignment = LineAlignment.View;
             _waterLine.textureMode = LineTextureMode.Stretch;
             _waterLine.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
@@ -843,16 +965,16 @@ public class PipePuzzleController : MonoBehaviour
             _waterLine.positionCount = 0;
             _waterLine.enabled = false;
 
-            Material lineMaterial = CreateFlowMaterial(_waterColor);
+            _waterLineMaterial = CreateFlowMaterial(_waterColor);
 
-            if (lineMaterial != null)
+            if (_waterLineMaterial != null)
             {
-                _waterLine.material = lineMaterial;
+                _waterLine.sharedMaterial = _waterLineMaterial;
             }
         }
     }
 
-    // 実行時用の水マテリアルを作成
+    // 水の色が照明に左右されにくいUnlitシェーダーを優先し、環境に応じて代替を探す。
     private static Material CreateFlowMaterial(Color color)
     {
         Shader shader = Shader.Find("Universal Render Pipeline/Unlit");
@@ -875,20 +997,20 @@ public class PipePuzzleController : MonoBehaviour
         Material material = new Material(shader);
         material.name = "RuntimeWaterFlow";
 
-        if (material.HasProperty(BaseColorId))
+        if (material.HasProperty(_baseColorId))
         {
-            material.SetColor(BaseColorId, color);
+            material.SetColor(_baseColorId, color);
         }
 
-        if (material.HasProperty(ColorId))
+        if (material.HasProperty(_colorId))
         {
-            material.SetColor(ColorId, color);
+            material.SetColor(_colorId, color);
         }
 
         return material;
     }
 
-    // 指定タイルの水嵩を設定する
+    // MaterialPropertyBlockでタイルごとの水量・色を変え、共有マテリアル自体は変更しない。
     private void SetTileFill(Vector2Int cell, float fill)
     {
         if (cell.x < 0 || cell.x >= GridSize ||
@@ -910,7 +1032,7 @@ public class PipePuzzleController : MonoBehaviour
             return;
         }
 
-        float t = Mathf.Clamp01(fill);
+        float progress = Mathf.Clamp01(fill);
 
         for (int i = 0; i < renderers.Count; i++)
         {
@@ -921,32 +1043,34 @@ public class PipePuzzleController : MonoBehaviour
                 continue;
             }
 
-            Color tinted = Color.Lerp(baseColors[i], _waterColor, t * _waterTint);
+            // 水量と色の変化の強さを掛け合わせ、元の色から水色へ補間する。
+            Color tintedColor = Color.Lerp(baseColors[i], _waterColor, progress * _waterTint);
 
+            // 別のRendererに前回の設定が混ざらないよう、再利用するブロックを初期化する。
             _propertyBlock.Clear();
 
-            _propertyBlock.SetFloat(FillId, t);
-            _propertyBlock.SetColor(BaseColorId, tinted);
-            _propertyBlock.SetColor(ColorId, tinted);
-            _propertyBlock.SetColor(EmissionColorId, _waterEmissionColor * (_waterEmissionIntensity * t));
+            _propertyBlock.SetFloat(_fillId, progress);
+            _propertyBlock.SetColor(_baseColorId, tintedColor);
+            _propertyBlock.SetColor(_colorId, tintedColor);
+            _propertyBlock.SetColor(_emissionColorId, _waterEmissionColor * (_waterEmissionIntensity * progress));
 
             renderer.SetPropertyBlock(_propertyBlock);
         }
     }
 
-    // 全タイルの水嵩を0に戻す
+    // 接続が変わったときに、前回の通水による色や水量を残さないようにする。
     private void ClearTileFill()
     {
         for (int row = 0; row < GridSize; row++)
         {
-            for (int col = 0; col < GridSize; col++)
+            for (int column = 0; column < GridSize; column++)
             {
-                SetTileFill(new Vector2Int(col, row), 0f);
+                SetTileFill(new Vector2Int(column, row), 0f);
             }
         }
     }
 
-    // 水の表示をすべて消す
+    // 通水表示を非表示にして、次回の通水で同じオブジェクトを利用できるようにする。
     private void ClearFlowVisual()
     {
         ClearTileFill();
@@ -963,77 +1087,88 @@ public class PipePuzzleController : MonoBehaviour
         }
     }
 
+    // OnGUIでは同一フレーム内にも複数回呼ばれるため、描画とゲームの状態更新を分離する。
     private void OnGUI()
     {
+        DrawGrowthBar();
+
+        if (_isClear)
+        {
+            DrawClearLabel();
+        }
+    }
+
+    private void DrawGrowthBar()
+    {
         GUIStyle labelStyle = new GUIStyle(GUI.skin.label);
-
-        labelStyle.fontSize = 18;
+        labelStyle.fontSize = GrowthLabelFontSize;
         labelStyle.normal.textColor = Color.white;
+        GUI.Label(new Rect(GrowthBarX, GrowthLabelY, GrowthLabelWidth, GrowthLabelHeight), "植物の成長度", labelStyle);
 
-        GUI.Label(new Rect(20, 15, 280, 30), "植物の成長度", labelStyle);
-
+        // GUI.colorは後続の描画にも影響するため、描画前の値を保存する。
         Color originalColor = GUI.color;
+        float innerX = GrowthBarX + GrowthBarBorder;
+        float innerY = GrowthBarY + GrowthBarBorder;
+        float innerWidth = GrowthBarWidth - GrowthBarBorder * 2f;
+        float innerHeight = GrowthBarHeight - GrowthBarBorder * 2f;
 
-        // バーの外枠
         GUI.color = new Color(0.6f, 0.7f, 0.7f, 1f);
-        GUI.DrawTexture(new Rect(20, 48, 264, 28), Texture2D.whiteTexture);
-
-        // バーの背景
+        GUI.DrawTexture(new Rect(GrowthBarX, GrowthBarY, GrowthBarWidth, GrowthBarHeight), Texture2D.whiteTexture);
         GUI.color = new Color(0.08f, 0.1f, 0.1f, 1f);
-        GUI.DrawTexture(new Rect(22, 50, 260, 24), Texture2D.whiteTexture);
+        GUI.DrawTexture(new Rect(innerX, innerY, innerWidth, innerHeight), Texture2D.whiteTexture);
 
-        // 成長度に応じてバーの色を変更
-        Color barColor;
-
-        if (_plantGrowth >= 90)
-        {
-            barColor = new Color(1f, 0.1f, 0.1f, 1f);
-        }
-        else if (_plantGrowth >= 60)
-        {
-            barColor = new Color(1f, 0.45f, 0.05f, 1f);
-        }
-        else if (_plantGrowth >= 30)
-        {
-            barColor = new Color(1f, 0.9f, 0.1f, 1f);
-        }
-        else
-        {
-            barColor = new Color(0.2f, 1f, 0.55f, 1f);
-        }
-
-        // 成長度90%以上の場合は透明度を変化させる
+        // 成長度を0〜1に正規化し、バーの最大幅に対する表示幅を求める。
+        float progress = Mathf.Clamp01((float)_plantGrowth / MaxPlantGrowth);
+        Color barColor = GetGrowthBarColor();
         barColor.a = _blinkAlpha;
-
-        // 成長度に応じてバーを伸ばす
-        float progress = Mathf.Clamp01(_plantGrowth / 100f);
-
         GUI.color = barColor;
-
-        GUI.DrawTexture(
-            new Rect(22, 50, Mathf.Lerp(0f, 260f, progress), 24),
-            Texture2D.whiteTexture
-        );
-
+        GUI.DrawTexture(new Rect(innerX, innerY, innerWidth * progress, innerHeight), Texture2D.whiteTexture);
         GUI.color = originalColor;
+    }
 
-        // クリア表示
-        if (!_isClear)
+    // 植物の表示段階と同じ境界値を使い、危険度が色でも伝わるようにする。
+    private Color GetGrowthBarColor()
+    {
+        if (_plantGrowth >= FinalGrowthThreshold)
         {
-            return;
+            return new Color(1f, 0.1f, 0.1f, 1f);
         }
 
-        GUIStyle clearStyle = new GUIStyle(GUI.skin.label);
+        if (_plantGrowth >= SecondGrowthThreshold)
+        {
+            return new Color(1f, 0.45f, 0.05f, 1f);
+        }
 
-        clearStyle.fontSize = 48;
+        if (_plantGrowth >= FirstGrowthThreshold)
+        {
+            return new Color(1f, 0.9f, 0.1f, 1f);
+        }
+
+        return new Color(0.2f, 1f, 0.55f, 1f);
+    }
+
+    // 画面サイズに応じて中央に表示し、解像度が変わっても位置を維持する。
+    private void DrawClearLabel()
+    {
+        GUIStyle clearStyle = new GUIStyle(GUI.skin.label);
+        clearStyle.fontSize = ClearLabelFontSize;
         clearStyle.fontStyle = FontStyle.Bold;
         clearStyle.alignment = TextAnchor.MiddleCenter;
         clearStyle.normal.textColor = Color.green;
+        GUI.Label(new Rect(0f, (Screen.height - ClearLabelHeight) / 2f, Screen.width, ClearLabelHeight), "CLEAR!", clearStyle);
+    }
 
-        GUI.Label(
-            new Rect(0, Screen.height / 2f - 40f, Screen.width, 80f),
-            "CLEAR!",
-            clearStyle
-        );
+    // new Materialで生成したリソースは、シーン終了時に明示的に破棄する。
+    private void OnDestroy()
+    {
+        if (_waterHeadMaterial != null)
+        {
+            Destroy(_waterHeadMaterial);
+        }
+
+        if (_waterLineMaterial != null)
+        {
+            Destroy(_waterLineMaterial);
+        }
     }
 }
