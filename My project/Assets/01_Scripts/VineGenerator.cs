@@ -198,6 +198,8 @@ public class VineGenerator : MonoBehaviour
         public Transform LeafTransform { get; set; }
         public Vector3 Center { get; set; }
         public Vector3 Up { get; set; }
+        public Quaternion RestRotation { get; set; }
+        public float Phase { get; set; }
     }
 
     // 配置情報は根元から先端の順番で保存し、まだ生えていない葉だけを順番に確認する。
@@ -205,6 +207,66 @@ public class VineGenerator : MonoBehaviour
     private int _nextLeafIndex;
     // 葉が同時に密集して成長するのを抑えるため、次の葉までの待機時間を管理する。
     private float _leafStartCooldown;
+
+    [Header("ツタと葉の揺れ")]
+    [SerializeField] private bool _enableSway = true;
+    [Tooltip("主ツタの先端の最大移動量。ローカル座標で指定します。")]
+    [SerializeField, Min(0f)] private float _vineSwayAmount = 0.035f;
+    [Tooltip("主な波の速さ。1で毎秒1往復、0でツタの揺れを解除します。")]
+    [SerializeField, Min(0f)] private float _vineSwaySpeed = 0.28f;
+    [Tooltip("葉の元の向きから左右に振れる最大角度です。")]
+    [SerializeField, Range(0f, 30f)] private float _leafSwayAngle = 9f;
+    [SerializeField, Min(0f)] private float _leafSwaySpeed = 0.75f;
+
+    private const float FullTurn = 2f * Mathf.PI;
+    private const float PhaseSpacing = 2.4f;
+    private const float SecondaryFrequency = 1.63f;
+    private const float SecondaryWeight = 0.28f;
+    private const float BranchDamping = 0.55f;
+    private VineGenerator _swayRoot;
+    private float _phase;
+    private float _vineTime;
+    private float _leafTime;
+    private bool _wasSwaying;
+    private bool _wasBending;
+    private Vector3[] _restVertices;
+    private Vector3[] _windDirections;
+    private Vector3[] _sectionOffsets;
+    private Vector3 _branchOrigin;
+    private float _attachmentProgress;
+
+    private bool _isGrowthPending;
+
+    // Inspectorから実行し、パズルの開始通知とツタ自身の描画を別々に確認する。
+    [ContextMenu("ツタの状態を確認")]
+    private void ReportGrowth()
+    {
+        if (!Application.isPlaying)
+        {
+            Debug.Log("再生中に実行してください。", this);
+            return;
+        }
+        if (_generatedMesh == null)
+        {
+            Debug.LogWarning($"[{name}] 未初期化。階層内で有効={gameObject.activeInHierarchy}、開始待ち={_isGrowthPending}。制御点と親の有効状態を確認してください。", this);
+            return;
+        }
+        Vector3 start = transform.TransformPoint(GetCurvePoint(0f));
+        Vector3 end = transform.TransformPoint(GetCurvePoint(1f));
+        Debug.Log($"[{name}] 開始済み={_hasStarted}、成長率={_growthProgress:P0}、有効={isActiveAndEnabled}、描画設定={_meshRenderer.enabled}、壁設定={_enableWallGrowth}、根元={start}、予定先端={end}、現在の描画範囲={_meshRenderer.bounds}", this);
+    }
+
+    [ContextMenu("このツタをテスト再生")]
+    private void TestGrowth()
+    {
+        if (!Application.isPlaying || !isActiveAndEnabled || _hasStarted)
+        {
+            ReportGrowth();
+            return;
+        }
+        PlayGrowth();
+        ReportGrowth();
+    }
 
     private void Awake()
     {
@@ -220,11 +282,17 @@ public class VineGenerator : MonoBehaviour
             return;
         }
 
+        // 同じ設定のツタを複製しても、全てが同時に往復しないようにする。
+        if (!_isBranch)
+        {
+            _swayRoot = this;
+            _phase = (float)new System.Random(GetInstanceID()).NextDouble() * FullTurn;
+        }
         InitializeMesh();
         InitializeLeaves();
         InitializeBranches();
 
-        if (_playOnAwake)
+        if (_playOnAwake || _isGrowthPending)
         {
             PlayGrowth();
         }
@@ -235,6 +303,10 @@ public class VineGenerator : MonoBehaviour
         if (_isGrowing)
         {
             UpdateGrowth();
+        }
+        else if (_hasStarted && _growthProgress > 0f)
+        {
+            UpdateSway(false);
         }
 
         // ツタが伸び切っても、開始間隔の影響で未生成の葉が残る場合がある。
@@ -249,7 +321,14 @@ public class VineGenerator : MonoBehaviour
     public void PlayGrowth()
     {
         // 初期化失敗時や演出の二重実行時にメッシュを更新しない。
-        if (_hasStarted || _generatedMesh == null)
+        // 非アクティブな親が有効になる前に届いた開始通知を、Awakeまで保留する。
+        if (_generatedMesh == null)
+        {
+            _isGrowthPending = true;
+            return;
+        }
+        _isGrowthPending = false;
+        if (_hasStarted)
         {
             return;
         }
@@ -265,13 +344,13 @@ public class VineGenerator : MonoBehaviour
         // MoveTowardsで成長率が1を超えないようにする。
         _growthProgress = Mathf.MoveTowards(_growthProgress, 1f, Time.deltaTime / Mathf.Max(MinGrowthDuration, _growthDuration));
         UpdateMesh(_growthProgress);
+        // 葉の生成で問題が起きても、先に主ツタの頂点を描画に反映しておく。
+        UpdateSway(true);
         // 有効な頂点座標を設定してから描画する。
         _meshRenderer.enabled = true;
         UpdateBranchGrowth();
-        // ツタの断面の太さも成長中は変化するため、すでに生えた葉の根元を追従させる。
-        UpdateLeafAttachments();
 
-        // 完成後は形状を維持したまま、毎フレームの頂点計算を停止する。
+        // 完成後は曲線と断面の再生成を止め、揺れには保存した頂点を使う。
         if (_growthProgress >= 1f)
         {
             _isGrowing = false;
@@ -378,8 +457,9 @@ public class VineGenerator : MonoBehaviour
         LeafGenerator leaf = Instantiate(_leafPrefab, transform, false);
         leaf.gameObject.name = $"VineLeaf_{index + 1:D2}";
         placement.LeafTransform = leaf.transform;
+        placement.RestRotation = leafRotation;
+        placement.Phase = _phase + index * PhaseSpacing;
         UpdateLeafAttachment(placement);
-        leaf.transform.localRotation = leafRotation;
         // Prefabの元の形状比率と葉ごとのランダムな倍率を、完成時のサイズとして保存する。
         Vector3 targetScale = _leafPrefab.transform.localScale * placement.Scale;
         // 葉のメッシュは根元が原点なので、Scaleを変えてもツタとの接続位置は移動しない。
@@ -415,7 +495,10 @@ public class VineGenerator : MonoBehaviour
         float sectionProgress = Mathf.Clamp01(placement.Progress / _growthProgress);
         float radius = Mathf.Lerp(_startRadius, _endRadius, sectionProgress);
         // 現在の半径を基準に葉の根元を少し内側へ埋め、太さの変化による浮きを抑える。
-        placement.LeafTransform.localPosition = placement.Center + placement.Up * (radius * LeafAttachmentRadiusRatio);
+        // 葉の根元を断面に追従させ、毎回元の回転から計算して角度の累積を防ぐ。
+        placement.LeafTransform.localPosition = placement.Center + SampleOffset(placement.Progress) + placement.Up * (radius * LeafAttachmentRadiusRatio);
+        float angle = _swayRoot._enableSway && _swayRoot._leafSwaySpeed > 0f ? _swayRoot._leafSwayAngle * Wave(_leafTime, placement.Phase) : 0f;
+        placement.LeafTransform.localRotation = Quaternion.AngleAxis(angle, placement.Up) * placement.RestRotation;
     }
 
     // 葉のメッシュを再生成せず、Transformの拡大だけで成長を表現する。
@@ -485,6 +568,11 @@ public class VineGenerator : MonoBehaviour
         branchObject.transform.localPosition = attachmentPoint;
         branchObject.layer = gameObject.layer;
         VineGenerator branch = branchObject.AddComponent<VineGenerator>();
+        // 子のAwakeより前に親の設定を共有し、実行中の調整を二次分岐にも反映する。
+        branch._swayRoot = _swayRoot;
+        branch._phase = _phase + (index + 1) * PhaseSpacing;
+        branch._branchOrigin = attachmentPoint;
+        branch._attachmentProgress = attachmentProgress;
         branch._controlPoints = branchPoints;
         branch._startRadius = branchRadius;
         branch._endRadius = Mathf.Max(MinBranchRadius, Mathf.Min(_endRadius, branchRadius * BranchTipRatio));
@@ -666,6 +754,9 @@ public class VineGenerator : MonoBehaviour
         // 断面数は分割数 + 1。初期設定では61断面 x 12頂点 = 732頂点。
         int vertexCount = (_segments + 1) * _radialSegments;
         _vertices = new Vector3[vertexCount];
+        _restVertices = new Vector3[vertexCount];
+        _windDirections = new Vector3[_segments + 1];
+        _sectionOffsets = new Vector3[_segments + 1];
         _uv = new Vector2[vertexCount];
         // 隣接する2断面の間に12面の四角形を作り、各面を2三角形（6頂点番号）で表す。
         // 初期設定では1440三角形、配列の要素数は4320になる。
@@ -735,6 +826,14 @@ public class VineGenerator : MonoBehaviour
             // 線形補間（Lerp）で根元から先端まで半径を小さくし、植物らしい形にする。
             // 成長率ではなく断面の進捗率を使うため、成長途中も先端が細くなる。
             float radius = Mathf.Lerp(_startRadius, _endRadius, segmentProgress);
+            // 床と壁に共通する横方向を優先し、面から浮き上がる動きを抑える。
+            Vector3 surface = GetSurfaceNormal(curveProgress);
+            Vector3 wind = Vector3.ProjectOnPlane(Vector3.right, surface);
+            if (wind.sqrMagnitude < MinimumDirection)
+            {
+                wind = Vector3.ProjectOnPlane(Vector3.forward, surface);
+            }
+            _windDirections[segment] = wind.normalized;
 
             for (int radial = 0; radial < _radialSegments; radial++)
             {
@@ -748,16 +847,100 @@ public class VineGenerator : MonoBehaviour
 
                 // 単位円上の方向に半径を掛けて太さを反映し、中心座標を足して頂点の位置を決める。
                 // この計算を全断面の全頂点に繰り返すことで、曲線に沿う筒ができる。
-                _vertices[index] = center + offset * radius;
+                _restVertices[index] = center + offset * radius;
             }
         }
+    }
 
+    // 周期の異なる波を混ぜ、規則的な振り子のように見えにくくする。
+    private static float Wave(float time, float phase)
+    {
+        return Mathf.Lerp(Mathf.Sin(time + phase), Mathf.Sin(time * SecondaryFrequency + phase), SecondaryWeight);
+    }
+
+    private void UpdateSway(bool hasGrowthUpdate)
+    {
+        bool isBending = _swayRoot._enableSway && _swayRoot._vineSwayAmount > 0f && _swayRoot._vineSwaySpeed > 0f;
+        bool isFluttering = _swayRoot._enableSway && _swayRoot._leafSwayAngle > 0f && _swayRoot._leafSwaySpeed > 0f;
+        bool isSwaying = isBending || isFluttering;
+        // OFFに切り替えた瞬間だけ元の姿勢に戻し、停止中の再計算を省く。
+        if (!hasGrowthUpdate && !isSwaying && !_wasSwaying)
+        {
+            return;
+        }
+        _vineTime += Time.deltaTime * _swayRoot._vineSwaySpeed * FullTurn;
+        _leafTime += Time.deltaTime * _swayRoot._leafSwaySpeed * FullTurn;
+        if (hasGrowthUpdate || isBending || _wasBending)
+        {
+            if (isBending)
+            {
+                ApplyBend();
+            }
+            else
+            {
+                // 揺れが無効なら、生成したままの形を直接使えるようにする。
+                System.Array.Clear(_sectionOffsets, 0, _sectionOffsets.Length);
+                UploadMesh(_restVertices);
+            }
+            UpdateBranchPositions();
+        }
+        _wasBending = isBending;
+        _wasSwaying = isSwaying;
+        UpdateLeafAttachments();
+    }
+
+    private void ApplyBend()
+    {
+        // 短い枝ほど振れ幅を抑え、先端だけが大きく動きすぎるのを防ぐ。
+        float amplitude = _swayRoot._vineSwayAmount * Mathf.Pow(BranchDamping, _branchDepth);
+        for (int segment = 0; segment <= _segments; segment++)
+        {
+            float progress = (float)segment / _segments * _growthProgress;
+            // 根元では重みが必ず0。先に行くほど波が遅れて届く。
+            float weight = Mathf.SmoothStep(0f, 1f, progress);
+            float displacement = amplitude * weight * Wave(_vineTime, _phase - progress * FullTurn);
+            Vector3 offset = _windDirections[segment] * displacement;
+            _sectionOffsets[segment] = offset;
+            // 同じ断面の頂点をまとめて動かすと、ツタの太さを維持できる。
+            int firstVertex = segment * _radialSegments;
+            for (int radial = 0; radial < _radialSegments; radial++)
+            {
+                int vertexIndex = firstVertex + radial;
+                _vertices[vertexIndex] = _restVertices[vertexIndex] + offset;
+            }
+        }
+        UploadMesh(_vertices);
+    }
+
+    private void UpdateBranchPositions()
+    {
+        // 枝の根元は親の移動分だけ動かし、枝自身の揺れはその先から加える。
+        for (int index = 0; index < _nextBranchIndex; index++)
+        {
+            VineGenerator branch = _branches[index];
+            if (branch != null)
+            {
+                branch.transform.localPosition = branch._branchOrigin + SampleOffset(branch._attachmentProgress);
+            }
+        }
+    }
+
+    private void UploadMesh(Vector3[] vertices)
+    {
         // 計算済みの頂点座標をMeshへ反映する。UVと三角形の配列は作り直さない。
-        _generatedMesh.vertices = _vertices;
+        _generatedMesh.vertices = vertices;
         // 形状が変わると光の当たり方も変わるため、頂点法線を再計算する。
         _generatedMesh.RecalculateNormals();
         // 変形後のメッシュを囲む範囲を更新し、描画範囲の判定に使えるようにする。
         _generatedMesh.RecalculateBounds();
+    }
+
+    // 枝や葉は断面の間にも生えるため、前後の断面の移動量を補間する。
+    private Vector3 SampleOffset(float progress)
+    {
+        float section = Mathf.Clamp01(progress / _growthProgress) * _segments;
+        int lower = Mathf.Min(Mathf.FloorToInt(section), _segments - 1);
+        return Vector3.Lerp(_sectionOffsets[lower], _sectionOffsets[lower + 1], section - lower);
     }
 
     // 隣り合う断面の4頂点を結び、2枚の三角形で四角形の側面を作る。
